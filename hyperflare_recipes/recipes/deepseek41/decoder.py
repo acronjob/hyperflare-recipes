@@ -1459,7 +1459,7 @@ class PreparedLayer:
                 s.shared.intermediate, s.shared.output, session=session, name=name + ".shared", workspace=workspace,
                 swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto")
             self.concurrent_shared = None
-            if mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap:
+            if mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 256 and workspace.overlap:
                 rows = s.ffn_hc.normalized.shape[0]
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
