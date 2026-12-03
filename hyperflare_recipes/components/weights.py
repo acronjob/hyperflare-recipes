@@ -1652,8 +1652,12 @@ class DirectWeightLoader:
         local, count = last - first, len(prefixes)
         key = count, hidden_size, local
         if key not in scale_scratch:
+            w13_rows = (2 * local + 127) // 128 * 128
+            w13_cols = (hidden_size // 32 + 3) // 4 * 4
+            w2_rows = (hidden_size + 127) // 128 * 128
+            w2_cols = (local // 32 + 3) // 4 * 4
             scale_scratch[key] = tuple(torch.empty(shape, dtype=torch.uint8, device=self.device)
-                for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size)))
+                for shape in ((count, w13_cols, w13_rows), (count, w2_cols, w2_rows)))
         if not any(encoded):
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
                 projection_names=projection_names, scale_compression=scale_compression,

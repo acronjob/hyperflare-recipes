@@ -158,10 +158,15 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
 
     def load_experts(self, prefixes, interval):
         text = self.config.text
+        local_n = interval[1] - interval[0]
+        # Inline 1-bit CSF requires 64-aligned local intermediate shards (e.g., TP4 N=576).
+        # Non-64-aligned shards (e.g., TP8 draft N=288) cannot use inline CSF and would
+        # otherwise incur per-step scale expansion kernels and larger scratch than native scales.
+        compression = self.expert_scale_compression if local_n % 64 == 0 else None
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
-            scale_compression=self.expert_scale_compression, scale_scratch=self._expert_scale_scratch)
+            scale_compression=compression, scale_scratch=self._expert_scale_scratch)
 
     def _selected_names(self):
         return {name for name in super()._selected_names()
