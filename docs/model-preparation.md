@@ -742,8 +742,18 @@ again.
 ## DeepSeek V4.1 Flash
 
 The `deepseek-v4.1-flash` alias selects `deepseek-ai/DeepSeek-V4.1-Flash-1017`
-and supports TP3 and TP4 text generation, reasoning, DSML tool calls, and images
-when the checkpoint contains its vision encoder.
+and implements TP3, TP4, TP6, and TP8 (plus TP2 with `--tiered-moe-offload`)
+text generation, reasoning, DSML tool calls, and images when the checkpoint
+contains its vision encoder (qualified for end-to-end serving: TP3 and TP4;
+TP8 and stage-split EP×TP with optional `--encoder-ep-size`, `--decoder-ep-size`,
+and `--draft-ep-size` in `{1, 2, 4, 8}` are implemented and verified for 8-GPU
+SM120 layer-level parity and TP8 vocabulary-parallel head sharding, while
+full-model TP8 `flare run` serving and TP8 `--row-shard-prefill` are not yet
+end-to-end qualified). Pure TP8 yields 288-wide routed expert shards
+(`288 % 64 != 0`), so `--expert-scale-compression csf` rejects non-64-aligned
+shards and requires either `--expert-scale-compression native` or EP ≥ 2 on
+each active stage at TP8 (EP ≥ 2 also avoids W4A8 N256 scale-padding overhead
+on 288-wide shards).
 TP3 partitions the 2304-wide routed and shared experts into 768-wide shards
 without padding. Attention partitions whole output groups: padding eight groups
 to nine gives each rank three groups and 24 heads. The last rank's extra group
@@ -942,7 +952,7 @@ Use an ordinary export when first changing either head's weight format.
 `--vocabulary-parallel-sampling` keeps DeepSeek V4.1 proposal and verification
 probabilities on their vocabulary-owning GPUs. Only normalization statistics,
 selected-token probabilities, and residual winners cross ranks. The default is
-disabled. DeepSeek V4.1 requires TP4 for this option; its TP3 gather is unavailable.
+disabled. DeepSeek V4.1 implements this option for TP4, TP6, and TP8; its TP3 gather is unavailable.
 The option requires positive learned draft depth and supports BF16 or
 row-scaled FP8 Markov weights; NVFP4 Markov weights are unsupported. Target
 vocabulary weights and logits retain BF16 and FP32 precision. Full softmax and

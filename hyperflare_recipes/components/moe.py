@@ -20,6 +20,14 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
 
+def map_expert_ids(ids: torch.Tensor, expert_map: torch.Tensor) -> torch.Tensor:
+    """Map global expert IDs through a per-rank local table, preserving invalid/-1 entries as -1."""
+    global_experts = expert_map.shape[0]
+    valid = (ids >= 0) & (ids < global_experts)
+    safe = ids.clamp(0, global_experts - 1).to(torch.int64)
+    return torch.where(valid, expert_map[safe], -1).to(ids.dtype)
+
+
 def _prepare_scale_expansion(state, *, ids, experts, workspace):
     call = moe_fixtures.scale_expansion_call(state, ids=torch.zeros_like(ids), experts=experts)
     return replace(call, owners=prime_owners(workspace, *call.owners))
@@ -208,6 +216,9 @@ class PreparedRoutedExperts:
         from hyperflare_recipes.components.moe_sm103 import Sm103Experts, Sm103RoutedExperts
 
         if isinstance(experts, Sm103Experts):
+            expert_map = kwargs.pop("expert_map", None)
+            if expert_map is not None:
+                raise ValueError("expert_map is not supported with SM103 experts")
             return Sm103RoutedExperts(source, experts, *args, **kwargs)
         if getattr(experts, "_is_offloaded_layer_scales", False):
             from hyperflare_recipes.components.tiered_moe_offload import (
@@ -216,6 +227,9 @@ class PreparedRoutedExperts:
             )
 
             if isinstance(experts, OffloadedLayerScales):
+                expert_map = kwargs.pop("expert_map", None)
+                if expert_map is not None:
+                    raise ValueError("expert_map is not supported with tiered-offload experts")
                 return PreparedTieredRoutedExperts.from_offloaded_scales(
                     source, experts, *args, **kwargs,
                 )
@@ -224,8 +238,25 @@ class PreparedRoutedExperts:
     def __init__(self, source, experts, ids, weights, output, *, session: PreparationSession, name: str,
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, routing=None, router=None, route_output=None, activation_mode=None,
-                 a_scales=None, reserve_sms: int = 0):
+                 a_scales=None, reserve_sms: int = 0, expert_map: torch.Tensor | None = None):
         from b12x.moe.fused_moe import materialize_scale_templates
+
+        if expert_map is not None:
+            if (not isinstance(expert_map, torch.Tensor) or expert_map.ndim != 1
+                    or expert_map.dtype != torch.int32 or expert_map.device != experts.device
+                    or expert_map.shape[0] <= 0 or expert_map.shape[0] % experts.num_experts != 0):
+                raise ValueError(
+                    "expert_map must be a 1D int32 tensor on experts.device whose length is a positive multiple of experts.num_experts"
+                )
+            if router is not None:
+                raise ValueError("expert_map is not supported with integrated routing")
+            ep_size = expert_map.shape[0] // experts.num_experts
+            record_numeric_tensor(expert_map)
+        else:
+            ep_size = 1
+        self.expert_map = expert_map
+        self._eager_ids = None
+        self._mapped_ids = None
 
         materialize_scale_templates(experts)
         # b12x owns the final weight/scale planes after repacking. Classify those
@@ -290,7 +321,11 @@ class PreparedRoutedExperts:
 
             output = route_output
             self.output = output
-            self.output_source = WeightedGroupSource(output, weights, ids, experts.num_experts)
+            source_ids = ids
+            if self.expert_map is not None:
+                self._mapped_ids = torch.empty_like(ids)
+                source_ids = self._mapped_ids
+            self.output_source = WeightedGroupSource(output, weights, source_ids, experts.num_experts)
             self.grouped_output = True
         self.scratch = None
         self.router = router
@@ -308,6 +343,7 @@ class PreparedRoutedExperts:
         integrated_query = router.plan.query if self.route_inputs else None
         invocation = FrozenMapping({**precision, "tuning_route_pattern": TUNING_WORKLOAD_VERSION,
             "tuning_route_source": "b12x",
+            **({"tuning_ep_size": ep_size} if ep_size > 1 else {}),
             **({"tuning_execution": "cuda_graph"} if experts.has_csf_blocks else {})})
         self.scale_plan = fused_moe.plan_scale_expansion(
             experts, routes=ids.numel(), ids_dtype=ids.dtype, invocation=invocation,
@@ -354,17 +390,25 @@ class PreparedRoutedExperts:
             benchmark_call=partial(moe_fixtures.scale_expansion_benchmark_call,
                 source=source, experts=experts, top_k=ids.shape[1], session=session, name=name,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan,
-                integrated_query=integrated_query, output_template=output, a_scales=a_scales)),)
+                integrated_query=integrated_query, output_template=output, a_scales=a_scales,
+                ep_size=ep_size)),)
         declare(session, (*scale_requests, self.plan.request(name=name, prepare_call=prepare_call,
             dependencies=tuple(request.name for request in scale_requests),
             benchmark_call=partial(moe_fixtures.benchmark_call, source=source, experts=experts,
                 top_k=ids.shape[1], session=session, name=name, workspace=workspace,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan, precision=precision,
-                integrated_query=integrated_query, output_template=output, a_scales=a_scales)),))
+                integrated_query=integrated_query, output_template=output, a_scales=a_scales,
+                ep_size=ep_size)),))
 
         def finalize():
             self.scratch = planned_scratch(self.plan.scratch_specs(), workspace)
-            self.binding = fused_moe.bind(self.plan, a=source, topk_ids=ids, topk_weights=weights,
+            bound_ids = ids
+            if self.expert_map is not None and self.output is not None:
+                self._eager_ids = ids
+                if self._mapped_ids is None:
+                    self._mapped_ids = torch.empty_like(ids)
+                bound_ids = self._mapped_ids
+            self.binding = fused_moe.bind(self.plan, a=source, topk_ids=bound_ids, topk_weights=weights,
                 output=output, scratch=self.scratch, input_scales_static=True, **precision,
                 **route_input_templates, **scale_input_kwargs)
 
@@ -377,7 +421,7 @@ class PreparedRoutedExperts:
                 raise ValueError("functional compressed experts require an arena preparation-release boundary")
             self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
             self.integrated_routing = bool(self.route_inputs)
-            self.output = self.output_source = self.source = self.a_scales = None
+            self.output = self.output_source = self.source = self.a_scales = self._mapped_ids = None
             if self.router is not None:
                 self.router.functional(session=session)
             register_finalizer(session, self._finalize_functional, workspace=self.preparation_arena)
@@ -486,8 +530,9 @@ class PreparedRoutedExperts:
             torch.empty_strided(s_shape, s_stride, dtype=s_dtype, device=x_q.device)
             for s_shape, s_stride, s_dtype in self.scale_layouts
         ]
+        local_ids = ids if self.expert_map is None else map_expert_ids(ids, self.expert_map)
         prepared_moe_a4_prequant_out(
-            x_q, x_sf, weights, ids, output, scratch, self.scale_inputs, storage,
+            x_q, x_sf, weights, local_ids, output, scratch, self.scale_inputs, storage,
             self.plan.handle, True, None, None, None, None, None, False,
         )
         return output
@@ -518,35 +563,38 @@ class PreparedRoutedExperts:
             scratch = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
             storage = [torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                        for shape, stride, dtype in self.scale_layouts]
+            local_ids = ids if self.expert_map is None else map_expert_ids(ids, self.expert_map)
             if self.integrated_routing:
                 if router_logits is None or selected_logits is None:
                     raise ValueError("integrated experts require router logits and selected-logit destinations")
                 options = self.router.runtime_options(image_mask=image_mask, num_valid_tokens=num_valid_tokens)
-                prepared_routed_moe_out(source, router_logits, selected_logits, weights, ids, output,
+                prepared_routed_moe_out(source, router_logits, selected_logits, weights, local_ids, output,
                     scratch, self.scale_inputs, storage, self.plan.handle,
                     options.get("correction_bias"), options.get("image_correction_bias"),
                     options.get("image_mask"), options.get("num_valid_tokens"), False)
             elif getattr(self, "prequantized_input", False):
                 if a_scales is None:
                     raise ValueError("prequantized functional experts require a_scales")
-                prepared_moe_mxfp8_out(source, a_scales, weights, ids, output, scratch, self.scale_inputs, storage,
+                prepared_moe_mxfp8_out(source, a_scales, weights, local_ids, output, scratch, self.scale_inputs, storage,
                     self.plan.handle, True, None, None, None, None, None, False,
                     self.precision.get("a4_prefill"))
             elif a_scales is not None:
                 raise ValueError("a_scales requires prequantized MXFP8 expert preparation")
             elif prequant_a_values is not None and prequant_a_scales is not None:
-                prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, ids, output,
+                prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, local_ids, output,
                     scratch, self.scale_inputs, storage, self.plan.handle, True, None, None, None, None, None,
                     False, self.precision.get("a4_prefill"))
             else:
-                prepared_moe_out(source, weights, ids, output, scratch, self.scale_inputs, storage,
+                prepared_moe_out(source, weights, local_ids, output, scratch, self.scale_inputs, storage,
                     self.plan.handle, True, None, None, None, None, None, False,
                     self.precision.get("a4_prefill"))
             if self.grouped_output:
                 from hyperflare_recipes.components.collectives import WeightedGroupSource
 
-                return WeightedGroupSource(output, weights, ids, self.num_experts)
+                return WeightedGroupSource(output, weights, local_ids, self.num_experts)
             return output
+        if self.expert_map is not None:
+            self._mapped_ids.copy_(map_expert_ids(self._eager_ids, self.expert_map))
         fused_moe.run(binding=self.binding)
         return self.output
 

@@ -17,7 +17,7 @@ from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
 
-from .weights import ExpertWeights, LayerWeights
+from .weights import ExpertWeights, LayerWeights, prepare_routed_expert_shard
 
 
 def _pack_wo_mxfp8(wo_a: torch.Tensor, wo_b: torch.Tensor, *, groups: int, rank: int, group_width: int, hidden: int):
@@ -135,6 +135,7 @@ class DFly2Weights:
         expert_scale_compression=None,
         draft_head_quantization=None,
         draft_body_quantization=None,
+        draft_ep_size=1,
     ):
         if draft_body_quantization not in (None, "mxfp8"):
             raise ValueError("DFly2 draft body quantization must be None or 'mxfp8'")
@@ -196,11 +197,20 @@ class DFly2Weights:
                 }
 
                 ffn = p + ".ffn"
+                routed_inter_range, owned_experts, expert_map = prepare_routed_expert_shard(
+                    shard, draft_cfg.experts, draft_ep_size, text["moe_intermediate_size"], device,
+                    shared_interval=inter_range,
+                )
+                local_n = routed_inter_range[1] - routed_inter_range[0]
+                if expert_scale_compression == "csf" and local_n % 64 != 0:
+                    raise ValueError(
+                        f"MXFP4 CSF expert scale compression requires 64-aligned rank-local width; got {local_n}"
+                    )
                 experts = loader.load_mxfp4_experts(
-                    [f"{ffn}.experts.{e}" for e in range(draft_cfg.experts)],
+                    [f"{ffn}.experts.{e}" for e in owned_experts],
                     hidden_size=hidden,
                     intermediate_size=text["moe_intermediate_size"],
-                    intermediate_range=inter_range,
+                    intermediate_range=routed_inter_range,
                     swiglu_limit=text["swiglu_limit"],
                     scale_name="scale",
                     projection_names=("w3", "w1", "w2"),
@@ -219,6 +229,7 @@ class DFly2Weights:
                     loader.load_tensor(ffn + ".gate.bias_vl")
                     if config.vision is not None and f"{ffn}.gate.bias_vl" in loader._sources
                     else None,
+                    expert_map=expert_map,
                 )
                 residual = {
                     name: loader.load_tensor(f"{p}.{name}")
